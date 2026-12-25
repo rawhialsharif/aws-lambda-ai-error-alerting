@@ -19,12 +19,141 @@
     },
     {
       "parameters": {
-        "jsCode": "const body = $('Webhook').first().json.body;\nconst sns = typeof body === 'string' ? JSON.parse(body) : body;\n\n// Lambda's on-failure destination puts its record, as JSON, in the SNS \"Message\" field.\nlet record = {};\ntry { record = JSON.parse(sns.Message); } catch { record = { responsePayload: { errorMessage: String(sns.Message) } }; }\nconst context = record.requestContext ?? {};\nconst error = record.responsePayload ?? {};\n\nreturn [{\n  json: {\n    functionName: context.functionArn?.split(':')[6] ?? 'unknown',\n    errorType: error.errorType ?? 'Unknown',\n    errorMessage: error.errorMessage ?? 'No error message',\n    stackTrace: (error.stackTrace ?? []).join(''),\n    requestId: context.requestId ?? 'unknown',\n    timestamp: record.timestamp ?? sns.Timestamp,\n  },\n}];"
+        "assignments": {
+          "assignments": [
+            {
+              "id": "topic",
+              "name": "topicArn",
+              "value": "YOUR_SNS_TOPIC_ARN",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        220,
+        0
+      ],
+      "id": "settings",
+      "name": "Settings"
+    },
+    {
+      "parameters": {
+        "jsCode": "// SNS posts JSON with a text/plain content type, so the body can arrive as a string.\nconst body = $('Webhook').first().json.body;\nconst msg = typeof body === 'string' ? JSON.parse(body) : body;\nconst { topicArn } = $('Settings').first().json;\n\nif (!['Notification', 'SubscriptionConfirmation'].includes(msg.Type)) {\n  throw new Error('Rejected: unsupported SNS message type');\n}\nif (msg.TopicArn !== topicArn) {\n  throw new Error('Rejected: message is not from the configured SNS topic');\n}\n// Only ever fetch URLs hosted by SNS itself, otherwise an attacker could supply their own certificate.\nconst isSnsUrl = (u) => /^https:\\/\\/sns\\.[a-z0-9-]+\\.amazonaws\\.com(\\.cn)?\\//.test(String(u));\nif (!isSnsUrl(msg.SigningCertURL) || !/\\.pem$/.test(msg.SigningCertURL)) {\n  throw new Error('Rejected: untrusted signing certificate URL');\n}\nif (msg.Type === 'SubscriptionConfirmation' && !isSnsUrl(msg.SubscribeURL)) {\n  throw new Error('Rejected: untrusted subscribe URL');\n}\n// Limit how long a captured message can be replayed.\nconst age = Date.now() - Date.parse(msg.Timestamp);\nif (!(Math.abs(age) < 60 * 60 * 1000)) {\n  throw new Error('Rejected: message timestamp is too old or invalid');\n}\nreturn [{ json: msg }];"
       },
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        220,
+        440,
+        0
+      ],
+      "id": "parse-sns-message",
+      "name": "Parse SNS Message"
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.SigningCertURL }}",
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        0
+      ],
+      "id": "get-signing-certificate",
+      "name": "Get Signing Certificate",
+      "retryOnFail": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Requires NODE_FUNCTION_ALLOW_BUILTIN=crypto on the n8n server.\nconst crypto = require('crypto');\nconst msg = $('Parse SNS Message').first().json;\n\nconst fields = msg.Type === 'Notification'\n  ? ['Message', 'MessageId', 'Subject', 'Timestamp', 'TopicArn', 'Type']\n  : ['Message', 'MessageId', 'SubscribeURL', 'Timestamp', 'Token', 'TopicArn', 'Type'];\nconst signed = fields\n  .filter((f) => msg[f] !== undefined && msg[f] !== null)\n  .map((f) => `${f}\\n${msg[f]}\\n`)\n  .join('');\n\nconst algorithm = { 1: 'RSA-SHA1', 2: 'RSA-SHA256' }[msg.SignatureVersion];\nif (!algorithm) throw new Error('Rejected: unknown signature version');\n\nconst valid = crypto\n  .createVerify(algorithm)\n  .update(signed, 'utf8')\n  .verify($input.first().json.data, msg.Signature, 'base64');\nif (!valid) throw new Error('Rejected: invalid SNS signature');\n\nreturn [{ json: { ...msg, isSubscription: msg.Type === 'SubscriptionConfirmation' } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        0
+      ],
+      "id": "verify-signature",
+      "name": "Verify Signature"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.isSubscription }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        0
+      ],
+      "id": "subscription-request",
+      "name": "Subscription Request?"
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.SubscribeURL }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        -220
+      ],
+      "id": "confirm-subscription",
+      "name": "Confirm Subscription"
+    },
+    {
+      "parameters": {
+        "jsCode": "const sns = $('Verify Signature').first().json;\n\n// Lambda's on-failure destination puts its record, as JSON, in the SNS \"Message\" field.\nlet record = {};\ntry { record = JSON.parse(sns.Message); } catch { record = { responsePayload: { errorMessage: String(sns.Message) } }; }\nconst context = record.requestContext ?? {};\nconst error = record.responsePayload ?? {};\n\nreturn [{\n  json: {\n    functionName: context.functionArn?.split(':')[6] ?? 'unknown',\n    errorType: error.errorType ?? 'Unknown',\n    errorMessage: error.errorMessage ?? 'No error message',\n    stackTrace: (error.stackTrace ?? []).join(''),\n    requestId: context.requestId ?? 'unknown',\n    timestamp: record.timestamp ?? sns.Timestamp,\n  },\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
         0
       ],
       "id": "normalize-error",
@@ -35,7 +164,7 @@
       "type": "n8n-nodes-base.manualTrigger",
       "typeVersion": 1,
       "position": [
-        0,
+        1100,
         240
       ],
       "id": "7e0f7dd4-64eb-4683-8378-4ff215ff35fe",
@@ -50,7 +179,7 @@
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
       "position": [
-        220,
+        1320,
         240
       ],
       "id": "sample-error",
@@ -63,7 +192,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        440,
+        1540,
         0
       ],
       "id": "incident",
@@ -86,7 +215,7 @@
       "type": "n8n-nodes-base.googleSheets",
       "typeVersion": 4.7,
       "position": [
-        660,
+        1760,
         0
       ],
       "id": "90f74369-87e2-4c51-ab4e-7a1fa1820d29",
@@ -107,7 +236,7 @@
       "type": "@n8n/n8n-nodes-langchain.agent",
       "typeVersion": 3.1,
       "position": [
-        880,
+        1980,
         0
       ],
       "id": "8dc9e009-7439-4743-b309-3303f234dc19",
@@ -124,7 +253,7 @@
       "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
       "typeVersion": 1,
       "position": [
-        860,
+        1960,
         240
       ],
       "id": "f2ceb6b8-85bd-4c3d-9e72-95b45f684ce9",
@@ -135,7 +264,7 @@
       "type": "@n8n/n8n-nodes-langchain.toolThink",
       "typeVersion": 1.1,
       "position": [
-        1000,
+        2100,
         240
       ],
       "id": "9876e409-34b7-43ca-8ec4-547b941fb22e",
@@ -148,7 +277,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1100,
+        2200,
         0
       ],
       "id": "build-message",
@@ -165,7 +294,7 @@
       "type": "n8n-nodes-base.discord",
       "typeVersion": 2,
       "position": [
-        1320,
+        2420,
         0
       ],
       "id": "727d54a5-159d-443f-a003-f30955e48333",
@@ -177,6 +306,68 @@
   "connections": {
     "Webhook": {
       "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Settings": {
+      "main": [
+        [
+          {
+            "node": "Parse SNS Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse SNS Message": {
+      "main": [
+        [
+          {
+            "node": "Get Signing Certificate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Signing Certificate": {
+      "main": [
+        [
+          {
+            "node": "Verify Signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Signature": {
+      "main": [
+        [
+          {
+            "node": "Subscription Request?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Subscription Request?": {
+      "main": [
+        [
+          {
+            "node": "Confirm Subscription",
+            "type": "main",
+            "index": 0
+          }
+        ],
         [
           {
             "node": "Normalize Error",
