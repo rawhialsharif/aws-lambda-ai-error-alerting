@@ -26,6 +26,12 @@
               "name": "topicArn",
               "value": "YOUR_SNS_TOPIC_ARN",
               "type": "string"
+            },
+            {
+              "id": "window",
+              "name": "groupMinutes",
+              "value": 15,
+              "type": "number"
             }
           ]
         },
@@ -148,7 +154,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const sns = $('Verify Signature').first().json;\n\n// Lambda's on-failure destination puts its record, as JSON, in the SNS \"Message\" field.\nlet record = {};\ntry { record = JSON.parse(sns.Message); } catch { record = { responsePayload: { errorMessage: String(sns.Message) } }; }\nconst context = record.requestContext ?? {};\nconst error = record.responsePayload ?? {};\n\nreturn [{\n  json: {\n    functionName: context.functionArn?.split(':')[6] ?? 'unknown',\n    errorType: error.errorType ?? 'Unknown',\n    errorMessage: error.errorMessage ?? 'No error message',\n    stackTrace: (error.stackTrace ?? []).join(''),\n    requestId: context.requestId ?? 'unknown',\n    timestamp: record.timestamp ?? sns.Timestamp,\n  },\n}];"
+        "jsCode": "const sns = $('Verify Signature').first().json;\n\n// Lambda's on-failure destination puts its record, as JSON, in the SNS \"Message\" field.\nlet record = {};\ntry { record = JSON.parse(sns.Message); } catch { record = { responsePayload: { errorMessage: String(sns.Message) } }; }\nconst context = record.requestContext ?? {};\nconst error = record.responsePayload ?? {};\n\nconst functionName = context.functionArn?.split(':')[6] ?? 'unknown';\nconst errorType = error.errorType ?? 'Unknown';\nconst errorMessage = error.errorMessage ?? 'No error message';\n\n// Same function + same error = same incident. IDs and numbers are ignored.\nconst fingerprint = [functionName, errorType, errorMessage.replace(/[0-9a-f]{8}-[0-9a-f-]{27}|\\d+/gi, '#').slice(0, 200)].join('|');\nconst windowMs = $('Settings').first().json.groupMinutes * 60 * 1000;\nconst window = Math.floor(Date.now() / windowMs);\n\nreturn [{\n  json: {\n    functionName,\n    errorType,\n    errorMessage,\n    stackTrace: (error.stackTrace ?? []).join(''),\n    requestId: context.requestId ?? 'unknown',\n    timestamp: record.timestamp ?? sns.Timestamp,\n    windowKey: `${window}|${fingerprint}`,\n    previousWindowKey: `${window - 1}|${fingerprint}`,\n  },\n}];"
       },
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -160,11 +166,193 @@
       "name": "Normalize Error"
     },
     {
+      "parameters": {
+        "resource": "table",
+        "operation": "create",
+        "tableName": "lambda_error_occurrences",
+        "columns": {
+          "column": [
+            {
+              "name": "windowKey",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {
+          "createIfNotExists": true
+        }
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1540,
+        0
+      ],
+      "id": "create-occurrence-table",
+      "name": "Create Occurrence Table",
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "lambda_error_occurrences"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "windowKey": "={{ $('Normalize Error').first().json.windowKey }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "windowKey",
+              "displayName": "windowKey",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1760,
+        0
+      ],
+      "id": "log-occurrence",
+      "name": "Log Occurrence",
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "lambda_error_occurrences"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "windowKey",
+              "condition": "eq",
+              "keyValue": "={{ $('Normalize Error').first().json.windowKey }}"
+            }
+          ]
+        },
+        "returnAll": false,
+        "limit": 1,
+        "orderBy": true,
+        "orderByColumn": "id",
+        "orderByDirection": "ASC"
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1980,
+        0
+      ],
+      "id": "get-first-in-window",
+      "name": "Get First in Window",
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Every occurrence is logged first, then only the earliest one in the window continues.\n// Logging before checking means simultaneous failures still produce a single alert.\nconst { windowKey } = $('Normalize Error').first().json;\nconst mine = $('Log Occurrence').first().json;\nconst first = $input.first().json;\n\n// If the table is unavailable, send the alert anyway: a duplicate is better than silence.\nconst tableWorked = mine.windowKey === windowKey && first.windowKey === windowKey;\nconst isRepeat = tableWorked && first.id !== mine.id;\nreturn isRepeat ? [] : [{ json: { windowKey } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        0
+      ],
+      "id": "skip-repeats",
+      "name": "Skip Repeats"
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "lambda_error_occurrences"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "windowKey",
+              "condition": "eq",
+              "keyValue": "={{ $('Normalize Error').first().json.previousWindowKey }}"
+            }
+          ]
+        },
+        "returnAll": false,
+        "limit": 1000
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2420,
+        0
+      ],
+      "id": "get-previous-window",
+      "name": "Get Previous Window",
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "deleteRows",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "lambda_error_occurrences"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "createdAt",
+              "condition": "lt",
+              "keyValue": "={{ $now.minus({ days: 1 }).toISO() }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2420,
+        -220
+      ],
+      "id": "delete-old-occurrences",
+      "name": "Delete Old Occurrences",
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
       "parameters": {},
       "type": "n8n-nodes-base.manualTrigger",
       "typeVersion": 1,
       "position": [
-        1100,
+        2200,
         240
       ],
       "id": "7e0f7dd4-64eb-4683-8378-4ff215ff35fe",
@@ -179,7 +367,7 @@
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
       "position": [
-        1320,
+        2420,
         240
       ],
       "id": "sample-error",
@@ -187,12 +375,12 @@
     },
     {
       "parameters": {
-        "jsCode": "// Real alerts and the manual test meet here, so everything after this node works for both.\nif (!$('Normalize Error').isExecuted) return [{ json: { ...$('Sample Error').first().json } }];\n\nreturn [{ json: $('Normalize Error').first().json }];"
+        "jsCode": "// Real alerts and the manual test meet here, so everything after this node works for both.\nif (!$('Normalize Error').isExecuted) return [{ json: { ...$('Sample Error').first().json, previousCount: 0 } }];\n\n// Lets the alert say how often the same error happened in the previous window.\nconst error = $('Normalize Error').first().json;\nconst previousCount = $input.all().filter((i) => i.json.windowKey === error.previousWindowKey).length;\nreturn [{ json: { ...error, previousCount } }];"
       },
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1540,
+        2640,
         0
       ],
       "id": "incident",
@@ -215,7 +403,7 @@
       "type": "n8n-nodes-base.googleSheets",
       "typeVersion": 4.7,
       "position": [
-        1760,
+        2860,
         0
       ],
       "id": "90f74369-87e2-4c51-ab4e-7a1fa1820d29",
@@ -236,7 +424,7 @@
       "type": "@n8n/n8n-nodes-langchain.agent",
       "typeVersion": 3.1,
       "position": [
-        1980,
+        3080,
         0
       ],
       "id": "8dc9e009-7439-4743-b309-3303f234dc19",
@@ -253,7 +441,7 @@
       "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
       "typeVersion": 1,
       "position": [
-        1960,
+        3060,
         240
       ],
       "id": "f2ceb6b8-85bd-4c3d-9e72-95b45f684ce9",
@@ -264,7 +452,7 @@
       "type": "@n8n/n8n-nodes-langchain.toolThink",
       "typeVersion": 1.1,
       "position": [
-        2100,
+        3200,
         240
       ],
       "id": "9876e409-34b7-43ca-8ec4-547b941fb22e",
@@ -272,12 +460,12 @@
     },
     {
       "parameters": {
-        "jsCode": "// Reached whether the AI agent succeeds or fails, so an alert goes out either way.\nconst incident = $('Incident').first().json;\nconst analysis = $input.first().json.output;\n\nlet content;\nif (typeof analysis === 'string' && analysis.trim()) {\n  content = analysis.trim();\n} else {\n  content = [\n    '**Lambda failure (AI analysis unavailable)**',\n    `**Function:** ${incident.functionName}`,\n    `**Error:** ${incident.errorType}: ${incident.errorMessage.slice(0, 500)}`,\n    `**Time:** ${incident.timestamp}`,\n    `**Request ID:** ${incident.requestId}`,\n    incident.stackTrace ? '```\\n' + incident.stackTrace.replaceAll('```', '~~~').slice(-900) + '\\n```' : '',\n  ].filter(Boolean).join('\\n');\n}\n\n// Error text must not be able to ping the whole server. Discord rejects messages over 2000 characters.\ncontent = content.replace(/@(everyone|here)/g, '@\\u200b$1').slice(0, 1900);\nreturn [{ json: { content } }];"
+        "jsCode": "// Reached whether the AI agent succeeds or fails, so an alert goes out either way.\nconst incident = $('Incident').first().json;\nconst analysis = $input.first().json.output;\n\nlet content;\nif (typeof analysis === 'string' && analysis.trim()) {\n  content = analysis.trim();\n} else {\n  content = [\n    '**Lambda failure (AI analysis unavailable)**',\n    `**Function:** ${incident.functionName}`,\n    `**Error:** ${incident.errorType}: ${incident.errorMessage.slice(0, 500)}`,\n    `**Time:** ${incident.timestamp}`,\n    `**Request ID:** ${incident.requestId}`,\n    incident.stackTrace ? '```\\n' + incident.stackTrace.replaceAll('```', '~~~').slice(-900) + '\\n```' : '',\n  ].filter(Boolean).join('\\n');\n}\n\nconst count = incident.previousCount;\nconst note = count > 1 ? `\\n\\n_This error also occurred ${count >= 1000 ? '1000+' : count} times in the previous window._` : '';\n\n// Error text must not be able to ping the whole server. Discord rejects messages over 2000 characters.\ncontent = content.replace(/@(everyone|here)/g, '@\\u200b$1').slice(0, 1900) + note;\nreturn [{ json: { content } }];"
       },
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        2200,
+        3300,
         0
       ],
       "id": "build-message",
@@ -294,7 +482,7 @@
       "type": "n8n-nodes-base.discord",
       "typeVersion": 2,
       "position": [
-        2420,
+        3520,
         0
       ],
       "id": "727d54a5-159d-443f-a003-f30955e48333",
@@ -377,6 +565,66 @@
         ]
       ]
     },
+    "Normalize Error": {
+      "main": [
+        [
+          {
+            "node": "Create Occurrence Table",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Occurrence Table": {
+      "main": [
+        [
+          {
+            "node": "Log Occurrence",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Occurrence": {
+      "main": [
+        [
+          {
+            "node": "Get First in Window",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get First in Window": {
+      "main": [
+        [
+          {
+            "node": "Skip Repeats",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Skip Repeats": {
+      "main": [
+        [
+          {
+            "node": "Get Previous Window",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Delete Old Occurrences",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
     "When clicking ‘Execute workflow’": {
       "main": [
         [
@@ -388,7 +636,7 @@
         ]
       ]
     },
-    "Normalize Error": {
+    "Get Previous Window": {
       "main": [
         [
           {
